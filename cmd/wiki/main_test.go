@@ -12,8 +12,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -23,7 +25,9 @@ func TestCLISession(t *testing.T) {
 	t.Setenv("HOME", dir)
 	t.Setenv("APPDATA", dir)
 	t.Setenv("WIKISAIKOU_PASSWORD", "not-used")
+	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		if err := r.ParseForm(); err != nil {
 			t.Error(err)
@@ -58,6 +62,11 @@ func TestCLISession(t *testing.T) {
 			fmt.Fprint(w, `{"logout":""}`)
 		case r.Form.Get("action") == "error":
 			fmt.Fprint(w, `{"error":{"code":"test-error","info":"Message"}}`)
+		case r.Form.Get("action") == "singleton":
+			if !reflect.DeepEqual(r.Form["format"], []string{"json"}) || !reflect.DeepEqual(r.Form["action"], []string{"singleton"}) {
+				t.Error("format and action must each be sent once")
+			}
+			fmt.Fprint(w, `{"query":{}}`)
 		case r.Form.Get("action") == "gateway":
 			w.Header().Set("Content-Type", "text/html")
 			w.WriteHeader(http.StatusBadGateway)
@@ -116,11 +125,35 @@ func TestCLISession(t *testing.T) {
 			t.Fatal("profile must be writable and readable by its owner only")
 		}
 	}
-	if err := run(ctx, []string{"api", "--profile", "example", "--method", "POST", "action=query", "list=a", "list=b"}, in, &out, &stderr); err != nil {
+	if err := run(ctx, []string{"api", "--profile", "example", "--method", "POST", "action=query", "assertuser=Alice", "list=a", "list=b"}, in, &out, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	if got := out.String(); got != "{\"query\":{\"userinfo\":{\"name\":\"Alice\"}}}\n" {
 		t.Fatalf("unexpected API output: %q", got)
+	}
+	for _, method := range []string{"GET", "POST"} {
+		if err := run(ctx, []string{"api", "--endpoint", srv.URL, "--method", method, "action=singleton", "format=json", "format=json"}, in, io.Discard, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := requests.Load()
+	for _, params := range [][]string{
+		{"action=query", "action=query"},
+		{"action=query", "action=logout"},
+		{"action=query|logout"},
+		{"action="},
+		{"action=query", "format=json", "format=xml"},
+		{"action=query", "assertuser=Other"},
+		{"action=query", "assertuser="},
+		{"action=query", "assertuser=Alice", "assertuser=Alice"},
+		{"action=query", "assertuser=Alice|Other"},
+	} {
+		if err := run(ctx, append([]string{"api", "--profile", "example"}, params...), in, io.Discard, io.Discard); err == nil {
+			t.Errorf("%v: expected local error", params)
+		}
+	}
+	if requests.Load() != before {
+		t.Fatal("invalid parameters must be rejected before sending an API request")
 	}
 	out.Reset()
 	if err := run(ctx, []string{"api", "--endpoint", srv.URL, "action=error"}, in, &out, &stderr); err == nil || !strings.Contains(out.String(), "test-error") {

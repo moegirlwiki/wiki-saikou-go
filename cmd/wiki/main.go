@@ -10,18 +10,16 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/moegirlwiki/wiki-saikou-go/mwapi"
-	"golang.org/x/net/publicsuffix"
 	"golang.org/x/term"
 )
 
@@ -84,13 +82,20 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 			if !ok || key == "" {
 				return errors.New("API parameters must be key=value pairs")
 			}
-			if key == "format" && value != "json" {
-				return errors.New("only format=json is supported")
+			if key == "format" {
+				if value != "json" {
+					return errors.New("only format=json is supported")
+				}
+				params.Set(key, value)
+				continue
 			}
 			params.Add(key, value)
 		}
-		if params.Get("action") == "" {
-			return errors.New("an action= parameter is required")
+		if len(params["action"]) != 1 || params.Get("action") == "" || strings.Contains(params.Get("action"), "|") {
+			return errors.New("provide exactly one nonempty action= parameter")
+		}
+		if len(params["assertuser"]) > 1 || strings.Contains(params.Get("assertuser"), "|") {
+			return errors.New("assertuser= must identify a single user")
 		}
 		method = strings.ToUpper(method)
 		if method != "GET" && method != "POST" {
@@ -174,11 +179,11 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	if err := verifyLogin(ctx, c, result.LgName); err != nil {
 		return err
 	}
-	jar := c.cookies()
+	jar := c.jar.snapshot()
 	if len(jar) == 0 {
 		return errors.New("login did not return session cookies")
 	}
-	if err := saveProfile(path, session{Endpoint: endpoint, Username: result.LgName, Cookies: jar}); err != nil {
+	if err := saveProfile(path, session{Version: profileVersion, Endpoint: endpoint, Username: result.LgName, Cookies: jar}); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(errOut, "Logged in as %s\n", result.LgName)
@@ -281,10 +286,12 @@ func requestProfile(ctx context.Context, path, method string, params url.Values)
 	if err != nil {
 		return nil, err
 	}
+	if asserted, ok := params["assertuser"]; ok && (len(asserted) != 1 || asserted[0] != s.Username) {
+		return nil, errors.New("assertuser= must match the selected profile's username")
+	}
 	params.Set("assertuser", s.Username)
-	before := c.cookies()
 	resp, reqErr := request(ctx, c, method, params)
-	if after := c.cookies(); !slices.Equal(before, after) {
+	if after := c.jar.snapshot(); !reflect.DeepEqual(s.Cookies, after) {
 		s.Cookies = after
 		err = saveProfile(path, s)
 	}
@@ -296,23 +303,7 @@ func requestProfile(ctx context.Context, path, method string, params url.Values)
 
 type client struct {
 	*mwapi.Client
-	endpoint *url.URL
-	jar      http.CookieJar
-}
-
-// Only persist cookies visible to the configured Action API endpoint.
-// CookieJar.Cookies exposes request values, not Set-Cookie metadata.
-type sessionCookie struct {
-	Name  string `json:"name"`
-	Value string `json:"value"`
-}
-
-func (c *client) cookies() []sessionCookie {
-	var out []sessionCookie
-	for _, ck := range c.jar.Cookies(c.endpoint) {
-		out = append(out, sessionCookie{Name: ck.Name, Value: ck.Value})
-	}
-	return out
+	jar *profileJar
 }
 
 func newClient(endpoint string, authenticated bool) (*client, error) {
@@ -326,7 +317,7 @@ func newClient(endpoint string, authenticated bool) (*client, error) {
 			return nil, errors.New("authenticated requests require HTTPS (except localhost and loopback IPs)")
 		}
 	}
-	jar, err := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
+	jar, err := newProfileJar(u)
 	if err != nil {
 		return nil, err
 	}
@@ -335,13 +326,16 @@ func newClient(endpoint string, authenticated bool) (*client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &client{Client: api, endpoint: u, jar: jar}, nil
+	return &client{Client: api, jar: jar}, nil
 }
 
+const profileVersion = 2
+
 type session struct {
-	Endpoint string          `json:"endpoint"`
-	Username string          `json:"username"`
-	Cookies  []sessionCookie `json:"cookies"`
+	Version  int           `json:"version"`
+	Endpoint string        `json:"endpoint"`
+	Username string        `json:"username"`
+	Cookies  []http.Cookie `json:"cookies"`
 }
 
 var profileName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
@@ -375,18 +369,20 @@ func loadClient(path string) (*client, session, error) {
 	if err != nil {
 		return nil, session{}, fmt.Errorf("invalid endpoint in local profile; run wiki login again: %w: %w", errInvalidProfile, err)
 	}
-	if len(s.Cookies) == 0 {
-		return nil, session{}, fmt.Errorf("%w: no cookies; run wiki login again", errInvalidProfile)
+	if s.Version != profileVersion {
+		return nil, session{}, fmt.Errorf("%w: unsupported cookie profile version; run wiki login again", errInvalidProfile)
 	}
-	var cookies []*http.Cookie
-	for _, item := range s.Cookies {
-		ck := &http.Cookie{Name: item.Name, Value: item.Value, Secure: c.endpoint.Scheme == "https", Path: "/"}
-		if err := ck.Valid(); err != nil {
-			return nil, session{}, fmt.Errorf("%w: invalid cookie; run wiki login again", errInvalidProfile)
+	cookies := make([]*http.Cookie, 0, len(s.Cookies))
+	for _, ck := range s.Cookies {
+		if !strings.HasPrefix(ck.Path, "/") || ck.MaxAge != 0 || !c.jar.accepts(ck) {
+			return nil, session{}, fmt.Errorf("%w: invalid cookie scope; run wiki login again", errInvalidProfile)
 		}
-		cookies = append(cookies, ck)
+		cookies = append(cookies, &ck)
 	}
-	c.jar.SetCookies(c.endpoint, cookies)
+	c.jar.SetCookies(&c.jar.origin, cookies)
+	if len(c.jar.snapshot()) == 0 {
+		return nil, session{}, fmt.Errorf("%w: no active cookies; run wiki login again", errInvalidProfile)
+	}
 	return c, s, nil
 }
 
