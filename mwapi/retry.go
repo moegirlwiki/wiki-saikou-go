@@ -119,15 +119,6 @@ func CreateRetryDelay(opt BackoffOptions) func(error, int) time.Duration {
 	}
 }
 
-// Shared work has its own timeout; canceling one caller only stops its wait.
-func sharedRequestContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	ctx = context.WithoutCancel(ctx)
-	if timeout > 0 {
-		return context.WithTimeout(ctx, timeout)
-	}
-	return context.WithCancel(ctx)
-}
-
 func waitRetry(ctx context.Context, p RetryPolicy, err error, count int) error {
 	if err := ctx.Err(); err != nil {
 		return err
