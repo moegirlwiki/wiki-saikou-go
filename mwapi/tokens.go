@@ -2,6 +2,7 @@ package mwapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -25,30 +26,48 @@ func (c *Client) InvalidateAllTokens() {
 	c.mu.Unlock()
 }
 
-func (c *Client) GetToken(ctx context.Context, tokenType TokenType) (string, error) {
-	c.mu.Lock()
-	if tok := c.tokens[tokenType]; tok != "" {
-		c.mu.Unlock()
-		return tok, nil
-	}
-	c.mu.Unlock()
+// Internal signal: the caller that led a shared fetch canceled its context.
+var errTokenLeaderCanceled = errors.New("token fetch canceled by its leader")
 
-	// Prevent token stampede within a single process.
-	v, err, _ := c.sf.Do("token:"+string(tokenType), func() (any, error) {
+func (c *Client) GetToken(ctx context.Context, tokenType TokenType) (string, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		c.mu.Lock()
-		if tok := c.tokens[tokenType]; tok != "" {
-			c.mu.Unlock()
+		tok := c.tokens[tokenType]
+		c.mu.Unlock()
+		if tok != "" {
 			return tok, nil
 		}
-		c.mu.Unlock()
+		result := c.sf.DoChan("token:"+string(tokenType), func() (any, error) {
+			c.mu.Lock()
+			tok := c.tokens[tokenType]
+			c.mu.Unlock()
+			if tok != "" {
+				return tok, nil
+			}
+			tokens, err := c.FetchTokens(ctx, tokenType)
+			if canceled := ctx.Err(); canceled != nil && (errors.Is(err, canceled) || errors.Is(err, context.Cause(ctx))) {
+				return "", errTokenLeaderCanceled
+			}
+			return tokens[tokenType], err
+		})
 
-		tokens, err := c.FetchTokens(ctx, tokenType)
-		return tokens[tokenType], err
-	})
-	if err != nil {
-		return "", err
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case r := <-result:
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			if r.Err == errTokenLeaderCanceled {
+				// A live waiter starts or joins a new fetch with a live context.
+				continue
+			}
+			return r.Val.(string), r.Err
+		}
 	}
-	return v.(string), nil
 }
 
 func (c *Client) PostWithToken(ctx context.Context, tokenType TokenType, p map[string]any, opt *PostWithTokenOptions) (*Response, error) {

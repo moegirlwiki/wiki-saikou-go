@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -219,6 +220,8 @@ func (c *Client) do(ctx context.Context, method string, np normalizedParams, pol
 		user := c.loggedInUser
 		c.mu.Unlock()
 		if user != "" && np.Values.Get("assertuser") == "" {
+			// A token retry reuses np. Keep the generated assertion local.
+			np.Values = maps.Clone(np.Values)
 			np.Values.Set("assertuser", user)
 			remaining = c.reloginRetry
 		}
