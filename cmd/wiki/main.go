@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,16 +10,18 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
-	"github.com/gofrs/flock"
 	"github.com/moegirlwiki/wiki-saikou-go/mwapi"
+	"golang.org/x/net/publicsuffix"
 	"golang.org/x/term"
 )
 
@@ -131,12 +132,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		return err
 	}
 	if command == "logout" {
-		unlock, err := lockProfile(ctx, path)
-		if err != nil {
-			return err
-		}
-		defer unlock()
-		c, _, err := loadClient(ctx, path)
+		c, _, err := loadClient(path)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
@@ -164,19 +160,11 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	if err != nil {
 		return err
 	}
-	unlock, err := lockProfile(ctx, path)
-	if err != nil {
-		return err
-	}
-	defer unlock()
 	password, err := loginPassword(in, errOut, os.Getenv("WIKISAIKOU_PASSWORD"), passwordStdin)
 	if err != nil {
 		return err
 	}
-	autoRelogin := false
-	result, err := c.LoginWithOptions(ctx, mwapi.LoginOptions{
-		Username: username, Password: password, AutoRelogin: &autoRelogin,
-	})
+	result, err := c.Login(ctx, username, password)
 	if err != nil {
 		return err
 	}
@@ -186,11 +174,8 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	if err := verifyLogin(ctx, c, result.LgName); err != nil {
 		return err
 	}
-	jar, err := c.ExportCookies()
-	if err != nil {
-		return err
-	}
-	if string(jar) == "[]" {
+	jar := c.cookies()
+	if len(jar) == 0 {
 		return errors.New("login did not return session cookies")
 	}
 	if err := saveProfile(path, session{Endpoint: endpoint, Username: result.LgName, Cookies: jar}); err != nil {
@@ -249,7 +234,7 @@ func loginPassword(in io.Reader, errOut io.Writer, envPassword string, fromStdin
 	return password, nil
 }
 
-func verifyLogin(ctx context.Context, c *mwapi.Client, username string) error {
+func verifyLogin(ctx context.Context, c *client, username string) error {
 	resp, err := c.Get(ctx, url.Values{
 		"action": {"query"}, "meta": {"userinfo"}, "assertuser": {username},
 	})
@@ -273,7 +258,7 @@ func verifyLogin(ctx context.Context, c *mwapi.Client, username string) error {
 	return nil
 }
 
-func request(ctx context.Context, c *mwapi.Client, method string, params url.Values) (*mwapi.Response, error) {
+func request(ctx context.Context, c *client, method string, params url.Values) (*mwapi.Response, error) {
 	var resp *mwapi.Response
 	var err error
 	if method == "POST" {
@@ -281,7 +266,10 @@ func request(ctx context.Context, c *mwapi.Client, method string, params url.Val
 	} else {
 		resp, err = c.Get(ctx, params)
 	}
-	if _, isAPI := mwapi.IsMediaWikiApiError(err); isAPI && resp != nil && json.Valid(resp.Raw) {
+	if err == nil && !json.Valid(resp.Raw) {
+		return resp, errors.New("expected JSON from the MediaWiki Action API")
+	}
+	if _, isAPI := err.(*mwapi.MediaWikiApiError); isAPI && resp != nil && json.Valid(resp.Raw) {
 		// The original MediaWiki diagnostic is written to stdout by the caller.
 		err = errors.New("MediaWiki API returned an error")
 	}
@@ -289,22 +277,14 @@ func request(ctx context.Context, c *mwapi.Client, method string, params url.Val
 }
 
 func requestProfile(ctx context.Context, path, method string, params url.Values) (*mwapi.Response, error) {
-	unlock, err := lockProfile(ctx, path)
+	c, s, err := loadClient(path)
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
-	c, s, err := loadClient(ctx, path)
-	if err != nil {
-		return nil, err
-	}
-	before, err := c.ExportCookies()
-	if err != nil {
-		return nil, err
-	}
+	params.Set("assertuser", s.Username)
+	before := c.cookies()
 	resp, reqErr := request(ctx, c, method, params)
-	after, err := c.ExportCookies()
-	if err == nil && !bytes.Equal(before, after) {
+	if after := c.cookies(); !slices.Equal(before, after) {
 		s.Cookies = after
 		err = saveProfile(path, s)
 	}
@@ -314,63 +294,54 @@ func requestProfile(ctx context.Context, path, method string, params url.Values)
 	return resp, reqErr
 }
 
-func newClient(endpoint string, authenticated bool) (*mwapi.Client, error) {
+type client struct {
+	*mwapi.Client
+	endpoint *url.URL
+	jar      http.CookieJar
+}
+
+// Only persist cookies visible to the configured Action API endpoint.
+// CookieJar.Cookies exposes request values, not Set-Cookie metadata.
+type sessionCookie struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+func (c *client) cookies() []sessionCookie {
+	var out []sessionCookie
+	for _, ck := range c.jar.Cookies(c.endpoint) {
+		out = append(out, sessionCookie{Name: ck.Name, Value: ck.Value})
+	}
+	return out
+}
+
+func newClient(endpoint string, authenticated bool) (*client, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
 		return nil, errors.New("provide an absolute --endpoint HTTP(S) URL without credentials")
 	}
-	var transport http.RoundTripper
 	if authenticated && u.Scheme == "http" {
 		isLocalhost := strings.EqualFold(u.Hostname(), "localhost")
 		if ip := net.ParseIP(u.Hostname()); !isLocalhost && (ip == nil || !ip.IsLoopback()) {
 			return nil, errors.New("authenticated requests require HTTPS (except localhost and loopback IPs)")
 		}
-		local := http.DefaultTransport.(*http.Transport).Clone()
-		local.Proxy = nil
-		if isLocalhost {
-			// Keep the HTTP Host as localhost, but never resolve it via DNS
-			// or an OS hosts entry when sending credentials over cleartext.
-			local.DialContext = dialLocalhost
-		}
-		transport = local
 	}
-	hc := &http.Client{
-		Timeout:   30 * time.Second,
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 || req.URL.Scheme != u.Scheme || !strings.EqualFold(req.URL.Host, u.Host) || req.URL.User != nil {
-				return http.ErrUseLastResponse
-			}
-			return nil
-		},
-	}
-	return mwapi.NewClient(endpoint, mwapi.WithHTTPClient(hc), mwapi.WithThrowOnApiError(true))
-}
-
-func dialLocalhost(ctx context.Context, network, address string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(address)
+	jar, err := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
 	if err != nil {
 		return nil, err
 	}
-	if !strings.EqualFold(host, "localhost") {
-		return nil, errors.New("localhost transport only accepts localhost")
+	hc := &http.Client{Timeout: 30 * time.Second, Jar: jar}
+	api, err := mwapi.NewClient(endpoint, mwapi.WithHTTPClient(hc), mwapi.WithKeepLogin(false), mwapi.WithThrowOnApiError(true))
+	if err != nil {
+		return nil, err
 	}
-	var d net.Dialer
-	conn, ipv4Err := d.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
-	if ipv4Err == nil {
-		return conn, nil
-	}
-	conn, ipv6Err := d.DialContext(ctx, network, net.JoinHostPort("::1", port))
-	if ipv6Err == nil {
-		return conn, nil
-	}
-	return nil, errors.Join(ipv4Err, ipv6Err)
+	return &client{Client: api, endpoint: u, jar: jar}, nil
 }
 
 type session struct {
 	Endpoint string          `json:"endpoint"`
 	Username string          `json:"username"`
-	Cookies  json.RawMessage `json:"cookies"`
+	Cookies  []sessionCookie `json:"cookies"`
 }
 
 var profileName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
@@ -389,46 +360,34 @@ func profilePath(name string) (string, error) {
 	return filepath.Join(dir, "wiki-saikou", "profile-"+name+".json"), nil
 }
 
-// Use a separate, persistent lock file: replacing or removing the profile
-// must not let another process take a lock on a different inode.
-func lockProfile(ctx context.Context, path string) (func(), error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return nil, err
-	}
-	lock := flock.New(path+".lock", flock.SetPermissions(0600))
-	wait, cancel := context.WithTimeout(ctx, time.Minute)
-	defer cancel()
-	ok, err := lock.TryLockContext(wait, 100*time.Millisecond)
-	if err != nil || !ok {
-		_ = lock.Close()
-		if err == nil {
-			err = errors.New("profile is busy")
-		}
-		return nil, fmt.Errorf("lock local profile: %w", err)
-	}
-	return func() { _ = lock.Close() }, nil
-}
-
 var errInvalidProfile = errors.New("invalid local profile")
 
-func loadClient(ctx context.Context, path string) (*mwapi.Client, session, error) {
+func loadClient(path string) (*client, session, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, session{}, fmt.Errorf("read local profile (run wiki login first): %w", err)
 	}
 	var s session
-	if err := json.Unmarshal(b, &s); err != nil || s.Username == "" || len(s.Cookies) == 0 {
+	if err := json.Unmarshal(b, &s); err != nil || s.Username == "" {
 		return nil, session{}, fmt.Errorf("%w; run wiki login again", errInvalidProfile)
 	}
 	c, err := newClient(s.Endpoint, true)
 	if err != nil {
 		return nil, session{}, fmt.Errorf("invalid endpoint in local profile; run wiki login again: %w: %w", errInvalidProfile, err)
 	}
-	_, err = c.LoginWithOptions(ctx, mwapi.LoginOptions{CookiesJSON: s.Cookies, AssertUser: s.Username, SkipVerification: true})
-	if err != nil && ctx.Err() == nil {
-		err = fmt.Errorf("%w; run wiki login again: %w", errInvalidProfile, err)
+	if len(s.Cookies) == 0 {
+		return nil, session{}, fmt.Errorf("%w: no cookies; run wiki login again", errInvalidProfile)
 	}
-	return c, s, err
+	var cookies []*http.Cookie
+	for _, item := range s.Cookies {
+		ck := &http.Cookie{Name: item.Name, Value: item.Value, Secure: c.endpoint.Scheme == "https", Path: "/"}
+		if err := ck.Valid(); err != nil {
+			return nil, session{}, fmt.Errorf("%w: invalid cookie; run wiki login again", errInvalidProfile)
+		}
+		cookies = append(cookies, ck)
+	}
+	c.jar.SetCookies(c.endpoint, cookies)
+	return c, s, nil
 }
 
 func saveProfile(path string, s session) error {

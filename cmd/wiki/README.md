@@ -37,14 +37,17 @@ Pass CLI options before the API parameters. Repeated keys become MediaWiki pipe-
 stdout when the response is valid JSON. API and transport failures exit nonzero
 and diagnostics go to stderr; HTML error pages are not printed to stdout.
 Requests using a profile go only to the saved origin. Authenticated HTTP
-is allowed only for loopback IPs and `localhost`, which is dialed directly
-over loopback without a proxy or DNS lookup. Requests are not
+is allowed only for loopback IPs and `localhost`, using the standard Go HTTP
+transport. Requests are not
 automatically paginated, and POST does not automatically fetch a CSRF token.
 
 Profiles contain session cookies, not passwords. They are stored in the
 current user's config directory; on Unix, newly created profile files have
 mode 0600. Treat those files as credentials. A named profile with expired
 cookies must be logged in again. Cookie changes are saved after each request.
-Commands using the same profile run one at a time (up to a minute waiting for
-the profile lock); separate profiles can run in parallel. If a server logout
+Only names and values visible to the configured API URL are persisted.
+Go's standard jar does not export cookie attributes such as expiry, path or
+domain. Treat a profile as a saved session for that endpoint only.
+Profiles are replaced atomically. Avoid concurrent commands on one profile:
+one process may overwrite another's cookie updates. If a server logout
 fails, the CLI still removes the local session and reports the server error.

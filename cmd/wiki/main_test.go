@@ -15,7 +15,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestCLISession(t *testing.T) {
@@ -63,6 +62,9 @@ func TestCLISession(t *testing.T) {
 			w.Header().Set("Content-Type", "text/html")
 			w.WriteHeader(http.StatusBadGateway)
 			fmt.Fprint(w, "<html>bad gateway</html>")
+		case r.Form.Get("action") == "rotate-error":
+			http.SetCookie(w, &http.Cookie{Name: "session", Value: "rotated", Path: "/"})
+			fmt.Fprint(w, `{"error":{"code":"denied"}}`)
 		case r.Form.Get("action") == "rotate":
 			http.SetCookie(w, &http.Cookie{Name: "session", Value: "rotated", Path: "/"})
 			fmt.Fprint(w, `{"query":{}}`)
@@ -128,7 +130,10 @@ func TestCLISession(t *testing.T) {
 	if err := run(ctx, []string{"api", "--endpoint", srv.URL, "action=gateway"}, in, &out, &stderr); err == nil || out.Len() != 0 {
 		t.Fatal("non-JSON HTTP errors must not write to stdout")
 	}
-	for _, action := range []string{"rotate", "check"} {
+	if err := run(ctx, []string{"api", "--profile", "example", "action=rotate-error"}, in, &out, &stderr); err == nil {
+		t.Error("API error was lost on cookie rotation")
+	}
+	for _, action := range []string{"check", "rotate", "check"} {
 		if err := run(ctx, []string{"api", "--profile", "example", "action=" + action}, in, &out, &stderr); err != nil {
 			t.Fatal(err)
 		}
@@ -136,6 +141,9 @@ func TestCLISession(t *testing.T) {
 
 	if err := run(ctx, []string{"logout", "--profile", "example"}, in, &out, &stderr); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(p + ".lock"); !os.IsNotExist(err) {
+		t.Error("unexpected profile lock file")
 	}
 	if _, err := os.Stat(p); !os.IsNotExist(err) {
 		t.Fatal("local profile was not removed")
@@ -163,31 +171,6 @@ func TestCLIRejectsUnsafeSessionTargets(t *testing.T) {
 	}
 }
 
-func TestProfileLockSerializesMutations(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "profile-example.json")
-	unlock, err := lockProfile(context.Background(), path)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	defer cancel()
-	other, err := lockProfile(ctx, path)
-	if other != nil {
-		other()
-	}
-	unlock()
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("same profile should remain locked until released: %v", err)
-	}
-
-	other, err = lockProfile(context.Background(), path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	other()
-}
-
 func TestLoginPasswordNonInteractive(t *testing.T) {
 	for _, tc := range []struct {
 		name, input, env, want string
@@ -207,7 +190,7 @@ func TestLoginPasswordNonInteractive(t *testing.T) {
 	}
 }
 
-func TestCLILocalhostUsesLoopback(t *testing.T) {
+func TestCLIAcceptsLocalhost(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if host, _, _ := net.SplitHostPort(r.Host); host != "localhost" {
 			t.Errorf("expected localhost Host, got %q", r.Host)
@@ -234,7 +217,7 @@ func TestMalformedProfileEndpointError(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"username":"Alice","cookies":[]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	_, _, err := loadClient(context.Background(), path)
+	_, _, err := loadClient(path)
 	if err == nil || !strings.Contains(err.Error(), "local profile; run wiki login again") {
 		t.Fatalf("expected profile-specific diagnostic, got %v", err)
 	}
