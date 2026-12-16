@@ -16,11 +16,9 @@ import (
 
 type cookieKey struct{ name, domain, path string }
 
-// profileJar leaves cookie acceptance and matching to the standard jar.
-// Keep a compact snapshot of Set-Cookie metadata: CookieJar.Cookies
-// returns request values but not their scope or expiration.
+// profileJar keeps one ordered snapshot of cookie scope and expiration.
+// A short-lived standard jar selects cookies for each request.
 type profileJar struct {
-	jar     *cookiejar.Jar
 	origin  url.URL
 	host    string
 	mu      sync.Mutex
@@ -37,7 +35,7 @@ func newProfileJar(origin *url.URL) (*profileJar, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &profileJar{jar: standardJar(), origin: *origin, host: strings.ToLower(host)}, nil
+	return &profileJar{origin: *origin, host: strings.ToLower(host)}, nil
 }
 
 func (j *profileJar) sameOrigin(u *url.URL) bool {
@@ -48,7 +46,11 @@ func (j *profileJar) Cookies(u *url.URL) []*http.Cookie {
 	if !j.sameOrigin(u) {
 		return nil
 	}
-	return j.jar.Cookies(u)
+	jar := standardJar()
+	for _, c := range j.snapshot() {
+		jar.SetCookies(&j.origin, []*http.Cookie{&c})
+	}
+	return jar.Cookies(u)
 }
 
 func (j *profileJar) key(c http.Cookie) cookieKey {
@@ -101,7 +103,6 @@ func (j *profileJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 			c.Expires = time.Unix(0, 0).UTC()
 		}
 		c.MaxAge = 0
-		j.jar.SetCookies(u, []*http.Cookie{&c})
 		key := j.key(c)
 		i := slices.IndexFunc(j.records, func(old http.Cookie) bool { return j.key(old) == key })
 		switch {
