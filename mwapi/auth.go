@@ -95,8 +95,9 @@ func (c *Client) Relogin(ctx context.Context) error {
 	return err
 }
 
-// Logout also forgets local credentials if the server is unavailable.
-// Detach rather than clear a caller-owned jar: it may be shared by other clients.
+// Logout clears SDK credentials and cached tokens even if the request fails.
+// A caller-supplied cookie jar is not replaced or cleared locally; it still
+// receives the server's Set-Cookie headers and remains the caller's responsibility.
 func (c *Client) Logout(ctx context.Context) error {
 	c.mu.Lock()
 	c.loggedInUser, c.loginUser, c.loginPass = "", "", ""
@@ -104,9 +105,11 @@ func (c *Client) Logout(ctx context.Context) error {
 	defer func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		hc := *c.hc
-		hc.Jar = newJar()
-		c.hc = &hc
+		if c.ownsJar {
+			hc := *c.hc
+			hc.Jar = newJar()
+			c.hc = &hc
+		}
 		c.tokens = map[TokenType]string{}
 	}()
 	resp, err := c.PostWithToken(ctx, TokenCSRF, map[string]any{"action": "logout"}, nil)

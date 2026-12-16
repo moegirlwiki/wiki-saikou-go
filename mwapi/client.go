@@ -102,6 +102,7 @@ type Client struct {
 	endpoint    *url.URL
 	hc          *http.Client
 	ua          string
+	ownsJar     bool
 
 	throwOnApiError bool
 	keepLogin       bool
@@ -155,6 +156,7 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 	}
 
 	if c.hc.Jar == nil {
+		c.ownsJar = true
 		c.hc.Jar = newJar()
 	}
 	// Keep the caller's transport, jar and redirect policy. Never replay
