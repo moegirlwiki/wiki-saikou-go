@@ -2,11 +2,10 @@ package mwapi
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
-
-	"golang.org/x/sync/singleflight"
 )
 
 type PostWithTokenOptions struct {
@@ -27,46 +26,48 @@ func (c *Client) InvalidateAllTokens() {
 	c.mu.Unlock()
 }
 
-func (c *Client) GetToken(ctx context.Context, tokenType TokenType) (string, error) {
-	c.mu.Lock()
-	if tok := c.tokens[tokenType]; tok != "" {
-		c.mu.Unlock()
-		return tok, nil
-	}
-	c.mu.Unlock()
+// Internal signal: the caller that led a shared fetch canceled its context.
+var errTokenLeaderCanceled = errors.New("token fetch canceled by its leader")
 
-	// Prevent token stampede within a single process.
-	v, err, _ := c.tokenSF().Do("token:"+string(tokenType), func() (any, error) {
+func (c *Client) GetToken(ctx context.Context, tokenType TokenType) (string, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		c.mu.Lock()
-		if tok := c.tokens[tokenType]; tok != "" {
-			c.mu.Unlock()
+		tok := c.tokens[tokenType]
+		c.mu.Unlock()
+		if tok != "" {
 			return tok, nil
 		}
-		c.mu.Unlock()
-
-		resp, err := c.Post(ctx, map[string]any{
-			"action": "query",
-			"meta":   "tokens",
-			"type":   string(tokenType),
+		result := c.sf.DoChan("token:"+string(tokenType), func() (any, error) {
+			c.mu.Lock()
+			tok := c.tokens[tokenType]
+			c.mu.Unlock()
+			if tok != "" {
+				return tok, nil
+			}
+			tokens, err := c.FetchTokens(ctx, tokenType)
+			if canceled := ctx.Err(); canceled != nil && (errors.Is(err, canceled) || errors.Is(err, context.Cause(ctx))) {
+				return "", errTokenLeaderCanceled
+			}
+			return tokens[tokenType], err
 		})
-		if err != nil {
-			return "", err
-		}
 
-		tok, err := extractToken(resp.Raw, tokenType)
-		if err != nil {
-			return "", err
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case r := <-result:
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			if r.Err == errTokenLeaderCanceled {
+				// A live waiter starts or joins a new fetch with a live context.
+				continue
+			}
+			return r.Val.(string), r.Err
 		}
-
-		c.mu.Lock()
-		c.tokens[tokenType] = tok
-		c.mu.Unlock()
-		return tok, nil
-	})
-	if err != nil {
-		return "", err
 	}
-	return v.(string), nil
 }
 
 func (c *Client) PostWithToken(ctx context.Context, tokenType TokenType, p map[string]any, opt *PostWithTokenOptions) (*Response, error) {
@@ -85,11 +86,10 @@ func (c *Client) PostWithToken(ctx context.Context, tokenType TokenType, p map[s
 		}
 	}
 
-	p2 := map[string]any{}
-	for k, v := range p {
-		p2[k] = v
+	np, err := normalizeParams(p)
+	if err != nil {
+		return nil, err
 	}
-
 	var lastErr error
 	for attempt := 0; attempt < retry; attempt++ {
 		if attempt > 0 || noCache {
@@ -100,9 +100,9 @@ func (c *Client) PostWithToken(ctx context.Context, tokenType TokenType, p map[s
 		if err != nil {
 			return nil, err
 		}
-		p2[tokenName] = tok
+		np.Values.Set(tokenName, tok)
 
-		resp, err := c.Post(ctx, p2)
+		resp, err := c.do(ctx, http.MethodPost, np, RetryPolicy{})
 		if err == nil {
 			// Even when throwOnApiError=false, token errors can appear in envelope.
 			if code := responseErrorCode(resp); isTokenErrorCode(code) {
@@ -118,7 +118,7 @@ func (c *Client) PostWithToken(ctx context.Context, tokenType TokenType, p map[s
 		}
 
 		lastErr = err
-		if e, ok := IsMediaWikiApiError(err); ok && isTokenErrorCode(e.Code) {
+		if e, ok := err.(*MediaWikiApiError); ok && isTokenErrorCode(e.Code) {
 			continue
 		}
 		return resp, err
@@ -143,30 +143,48 @@ func responseErrorCode(resp *Response) string {
 	return ""
 }
 
-func extractToken(raw json.RawMessage, tokenType TokenType) (string, error) {
+// GetFreshToken invalidates the cached token before fetching it.
+func (c *Client) GetFreshToken(ctx context.Context, t TokenType) (string, error) {
+	c.InvalidateToken(t)
+	return c.GetToken(ctx, t)
+}
+
+// FetchTokens requests all types in one Action API call and populates the cache.
+func (c *Client) FetchTokens(ctx context.Context, types ...TokenType) (map[TokenType]string, error) {
+	out := make(map[TokenType]string, len(types))
+	if len(types) == 0 {
+		return out, nil
+	}
+	values := make([]string, len(types))
+	for i, t := range types {
+		values[i] = string(t)
+	}
+	resp, err := c.Get(ctx, map[string]any{"action": "query", "meta": "tokens", "type": strings.Join(values, "|")})
+	if err != nil {
+		return nil, err
+	}
+	if apiErr := responseApiError(resp); apiErr != nil {
+		return nil, apiErr
+	}
 	var r struct {
 		Query struct {
 			Tokens map[string]string `json:"tokens"`
 		} `json:"query"`
 	}
-	if err := json.Unmarshal(raw, &r); err != nil {
-		return "", err
+	if err := resp.Into(&r); err != nil {
+		return nil, err
 	}
-
-	key := strings.ToLower(string(tokenType)) + "token"
-	tok := r.Query.Tokens[key]
-	if tok == "" {
-		return "", fmt.Errorf("missing %s token", tokenType)
+	for _, t := range types {
+		value := r.Query.Tokens[strings.ToLower(string(t))+"token"]
+		if value == "" {
+			return nil, fmt.Errorf("missing %s token", t)
+		}
+		out[t] = value
 	}
-	return tok, nil
-}
-
-func (c *Client) tokenSF() *singleflight.Group {
-	// singleflight.Group has no internal state that needs init; keep it in Client without pointer.
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c._sf == nil {
-		c._sf = &singleflight.Group{}
+	for t, v := range out {
+		c.tokens[t] = v
 	}
-	return c._sf
+	c.mu.Unlock()
+	return out, nil
 }

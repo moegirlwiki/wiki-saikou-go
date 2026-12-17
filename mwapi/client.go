@@ -7,14 +7,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"mime"
 	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
+	"net/textproto"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
+	"golang.org/x/net/publicsuffix"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -31,7 +35,8 @@ func WithUserAgent(ua string) Option {
 func WithHTTPClient(hc *http.Client) Option {
 	return func(c *Client) {
 		if hc != nil {
-			c.hc = hc
+			clone := *hc
+			c.hc = &clone
 		}
 	}
 }
@@ -52,7 +57,7 @@ func WithTimeout(d time.Duration) Option {
 		if c.hc == nil {
 			return
 		}
-		if d > 0 {
+		if d >= 0 {
 			c.hc.Timeout = d
 		}
 	}
@@ -86,10 +91,18 @@ func WithTokenRetry(n int) Option {
 	}
 }
 
+// WithRetryPolicy enables automatic retries for GET requests. POST retries
+// require an explicit per-request policy, since a write may have committed.
+func WithRetryPolicy(policy RetryPolicy) Option {
+	return func(c *Client) { c.retryPolicy = policy }
+}
+
 type Client struct {
-	endpoint *url.URL
-	hc       *http.Client
-	ua       string
+	retryPolicy RetryPolicy
+	endpoint    *url.URL
+	hc          *http.Client
+	ua          string
+	ownsJar     bool
 
 	throwOnApiError bool
 	keepLogin       bool
@@ -98,7 +111,7 @@ type Client struct {
 
 	mu     sync.Mutex
 	tokens map[TokenType]string
-	_sf    *singleflight.Group
+	sf     singleflight.Group
 
 	loggedInUser string
 	loginUser    string
@@ -113,28 +126,22 @@ func New(endpoint string, opts ...Option) *Client {
 	return c
 }
 
+func newJar() http.CookieJar {
+	jar, _ := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
+	return jar
+}
+
 func NewClient(endpoint string, opts ...Option) (*Client, error) {
 	u, err := url.Parse(endpoint)
-	if err != nil {
-		return nil, err
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+		return nil, fmt.Errorf("expected an absolute HTTP(S) endpoint without credentials")
 	}
-	if u.Scheme == "" || u.Host == "" {
-		return nil, fmt.Errorf("invalid endpoint URL (expect full URL): %q", endpoint)
-	}
-	if !strings.HasSuffix(u.Path, "api.php") {
-		return nil, fmt.Errorf("invalid endpoint path (expect .../api.php): %q", u.Path)
-	}
-
-	jar, _ := cookiejar.New(nil)
-	hc := &http.Client{
-		Jar:     jar,
-		Timeout: 30 * time.Second,
-	}
+	hc := &http.Client{Timeout: 30 * time.Second}
 
 	c := &Client{
 		endpoint:        u,
 		hc:              hc,
-		ua:              "mwapi-go/0.1",
+		ua:              "mwapi-go/0.2",
 		throwOnApiError: false,
 		keepLogin:       true,
 		reloginRetry:    3,
@@ -148,140 +155,148 @@ func NewClient(endpoint string, opts ...Option) (*Client, error) {
 		}
 	}
 
-	if c.hc == nil {
-		c.hc = hc
-	}
 	if c.hc.Jar == nil {
-		jar2, _ := cookiejar.New(nil)
-		c.hc.Jar = jar2
+		c.ownsJar = true
+		c.hc.Jar = newJar()
 	}
-
+	// Keep the caller's transport, jar and redirect policy. Never replay
+	// credentials or POST bodies to a different origin.
+	policy := c.hc.CheckRedirect
+	c.hc.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != u.Scheme || !strings.EqualFold(req.URL.Host, u.Host) || req.URL.User != nil {
+			return http.ErrUseLastResponse
+		}
+		if policy != nil {
+			return policy(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
 	return c, nil
 }
 
 func (c *Client) Get(ctx context.Context, p any) (*Response, error) {
-	return c.do(ctx, http.MethodGet, p, doOptions{})
+	return c.GetWithOptions(ctx, p, nil)
 }
 
 func (c *Client) Post(ctx context.Context, p any) (*Response, error) {
-	return c.do(ctx, http.MethodPost, p, doOptions{})
+	return c.PostWithOptions(ctx, p, nil)
 }
 
-type doOptions struct {
-	skipAssert  bool
-	skipRelogin bool
+type RequestOptions struct {
+	Retry *RetryPolicy
 }
 
-func (c *Client) do(ctx context.Context, method string, p any, opt doOptions) (*Response, error) {
+func (c *Client) GetWithOptions(ctx context.Context, p any, opt *RequestOptions) (*Response, error) {
+	policy := c.retryPolicy
+	if opt != nil && opt.Retry != nil {
+		policy = *opt.Retry
+	}
 	np, err := normalizeParams(p)
 	if err != nil {
 		return nil, err
 	}
+	return c.do(ctx, http.MethodGet, np, policy)
+}
 
-	action := strings.ToLower(np.Values.Get("action"))
-	meta := strings.ToLower(np.Values.Get("meta"))
-	typ := strings.ToLower(np.Values.Get("type"))
+func (c *Client) PostWithOptions(ctx context.Context, p any, opt *RequestOptions) (*Response, error) {
+	var policy RetryPolicy
+	if opt != nil && opt.Retry != nil {
+		policy = *opt.Retry
+	}
+	np, err := normalizeParams(p)
+	if err != nil {
+		return nil, err
+	}
+	return c.do(ctx, http.MethodPost, np, policy)
+}
 
-	// Keep-login: inject assertuser=username, but never for login or login-token.
-	shouldSkipAssert := opt.skipAssert
-	if action == "login" {
-		shouldSkipAssert = true
-	}
-	if action == "query" && meta == "tokens" && strings.Contains(typ, "login") {
-		shouldSkipAssert = true
-	}
-	if c.keepLogin && !shouldSkipAssert {
+func (c *Client) do(ctx context.Context, method string, np normalizedParams, policy RetryPolicy) (*Response, error) {
+	action := np.Values.Get("action")
+	login := action == "login" || (action == "query" && np.Values.Get("meta") == "tokens" && strings.Contains(np.Values.Get("type"), "login"))
+	remaining := 0
+	if c.keepLogin && !login && action != "logout" {
 		c.mu.Lock()
 		user := c.loggedInUser
 		c.mu.Unlock()
 		if user != "" && np.Values.Get("assertuser") == "" {
+			// A token retry reuses np. Keep the generated assertion local.
+			np.Values = maps.Clone(np.Values)
 			np.Values.Set("assertuser", user)
+			remaining = c.reloginRetry
 		}
 	}
-
-	var lastErr error
-	maxRelogin := 0
-	if !opt.skipRelogin {
-		maxRelogin = c.reloginRetry
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-
-	for attempt := 0; attempt <= maxRelogin; attempt++ {
-		resp, err := c.doOnce(ctx, method, np)
-		if err == nil {
-			if code := responseErrorCode(resp); isAssertUserFailedCode(code) && attempt < maxRelogin {
-				lastErr = &MediaWikiApiError{
-					Code:       code,
-					Message:    "assertuser failed",
-					HTTPStatus: resp.StatusCode,
-					Response:   resp,
-				}
-				if err2 := c.Relogin(ctx); err2 != nil {
-					return resp, errors.Join(lastErr, err2)
-				}
-				continue
-			}
-			if code := responseErrorCode(resp); isAssertUserFailedCode(code) && attempt == maxRelogin {
-				return resp, &MediaWikiApiError{
-					Code:       code,
-					Message:    "assertuser failed",
-					HTTPStatus: resp.StatusCode,
-					Response:   resp,
-				}
-			}
-			return resp, nil
-		}
-		lastErr = err
-
-		e, ok := IsMediaWikiApiError(err)
-		if !ok || e.Code == "" || !isAssertUserFailedCode(e.Code) {
-			return resp, err
-		}
-		if attempt == maxRelogin {
-			return resp, err
-		}
-		if err2 := c.Relogin(ctx); err2 != nil {
-			return resp, errors.Join(err, err2)
-		}
-		// Retry the original request after relogin.
-	}
-
-	return nil, lastErr
-}
-
-func (c *Client) doOnce(ctx context.Context, method string, np normalizedParams) (*Response, error) {
+	// Build a multipart body only once. The standard request's GetBody
+	// replays the encoded bytes, even when the original file was a stream.
 	req, err := c.buildRequest(ctx, method, np)
 	if err != nil {
 		return nil, err
 	}
+	return executeRetry(ctx, policy, func() (*Response, error) {
+		for {
+			attempt := req.Clone(ctx)
+			if req.GetBody != nil {
+				body, err := req.GetBody()
+				if err != nil {
+					return nil, err
+				}
+				attempt.Body = body
+			}
+			resp, err := c.doOnce(attempt)
+			if err != nil {
+				return resp, err
+			}
+			apiErr := responseApiError(resp)
+			if apiErr == nil {
+				return resp, nil
+			}
+			if remaining > 0 && isAssertUserFailedCode(apiErr.Code) {
+				remaining--
+				if err := c.Relogin(ctx); err != nil {
+					return resp, errors.Join(apiErr, err)
+				}
+				continue
+			}
+			if c.throwOnApiError || isAssertUserFailedCode(apiErr.Code) {
+				return resp, apiErr
+			}
+			return resp, nil
+		}
+	})
+}
 
-	res, err := c.hc.Do(req)
+func (c *Client) doOnce(req *http.Request) (*Response, error) {
+	c.mu.Lock()
+	hc := c.hc
+	c.mu.Unlock()
+	res, err := hc.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer res.Body.Close()
-
-	const maxBody = 32 << 20 // 32MiB
-	body, err := io.ReadAll(io.LimitReader(res.Body, maxBody))
-	if err != nil {
-		return nil, err
+	const maxBody = 32 << 20
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxBody+1))
+	if len(body) > maxBody {
+		body = nil
+		err = fmt.Errorf("response exceeds %d bytes", maxBody)
 	}
-
-	resp := &Response{
-		StatusCode: res.StatusCode,
-		Header:     res.Header.Clone(),
-		Raw:        json.RawMessage(body),
+	resp := &Response{StatusCode: res.StatusCode, Header: res.Header.Clone(), Raw: json.RawMessage(body)}
+	// The envelope is optional: Action API callers may request XML etc.
+	if err == nil {
+		_ = decodeEnvelope(body, &resp.Envelope)
 	}
-
-	// Best-effort parse the minimal envelope fields.
-	_ = json.Unmarshal(body, &resp.Envelope)
-
-	if c.throwOnApiError {
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		if apiErr := responseApiError(resp); apiErr != nil {
-			return resp, apiErr
+			err = apiErr
 		}
+		return resp, &HTTPError{StatusCode: res.StatusCode, Header: resp.Header, Cause: err}
 	}
-
-	return resp, nil
+	return resp, err
 }
 
 func (c *Client) buildRequest(ctx context.Context, method string, np normalizedParams) (*http.Request, error) {
@@ -316,27 +331,47 @@ func (c *Client) buildRequest(ctx context.Context, method string, np normalizedP
 		var buf bytes.Buffer
 		w := multipart.NewWriter(&buf)
 		for k, vs := range np.Values {
-			if len(vs) == 0 {
-				continue
+			for _, v := range vs {
+				if err := w.WriteField(k, v); err != nil {
+					return nil, err
+				}
 			}
-			_ = w.WriteField(k, vs[0])
 		}
-		for _, f := range np.Files {
+		for i, f := range np.Files {
+			if f.File.Reader == nil {
+				return nil, fmt.Errorf("nil upload reader for %s", f.Field)
+			}
 			filename := f.File.Filename
 			if filename == "" {
 				filename = f.Field
 			}
-			fw, err := w.CreateFormFile(f.Field, filename)
+			header := make(textproto.MIMEHeader)
+			header.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{"name": f.Field, "filename": filename}))
+			contentType := f.File.ContentType
+			if contentType == "" {
+				contentType = "application/octet-stream"
+			}
+			if _, _, err := mime.ParseMediaType(contentType); err != nil || strings.ContainsAny(contentType, "\r\n") {
+				return nil, fmt.Errorf("invalid content type for %s", f.Field)
+			}
+			header.Set("Content-Type", contentType)
+			fw, err := w.CreatePart(header)
 			if err != nil {
 				_ = w.Close()
 				return nil, err
 			}
+			start := buf.Len()
 			if _, err := io.Copy(fw, f.File.Reader); err != nil {
 				_ = w.Close()
 				return nil, err
 			}
+			// A bad token requires re-encoding the form with a new value.
+			// Reuse the bytes already written, not a second file-sized snapshot.
+			np.Files[i].File.Reader = bytes.NewReader(buf.Bytes()[start:])
 		}
-		_ = w.Close()
+		if err := w.Close(); err != nil {
+			return nil, err
+		}
 		body = &buf
 		contentType = w.FormDataContentType()
 	}

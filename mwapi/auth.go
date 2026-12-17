@@ -32,9 +32,14 @@ func (c *Client) Login(ctx context.Context, user, pass string) (*LoginResult, er
 			"lgpassword": pass,
 			"lgtoken":    tok,
 		})
+		if err == nil {
+			if apiErr := responseApiError(resp); apiErr != nil {
+				err = apiErr
+			}
+		}
 		if err != nil {
 			lastErr = err
-			if e, ok := IsMediaWikiApiError(err); ok && isTokenErrorCode(e.Code) {
+			if e, ok := err.(*MediaWikiApiError); ok && isTokenErrorCode(e.Code) {
 				continue
 			}
 			return nil, err
@@ -50,8 +55,10 @@ func (c *Client) Login(ctx context.Context, user, pass string) (*LoginResult, er
 		switch strings.ToLower(out.Login.Result) {
 		case "success":
 			c.mu.Lock()
-			c.loginUser = user
-			c.loginPass = pass
+			if c.keepLogin {
+				c.loginUser = user
+				c.loginPass = pass
+			}
 			c.loggedInUser = out.Login.LgName
 			c.mu.Unlock()
 
@@ -88,19 +95,29 @@ func (c *Client) Relogin(ctx context.Context) error {
 	return err
 }
 
+// Logout clears SDK credentials and cached tokens even if the request fails.
+// A caller-supplied cookie jar is not replaced or cleared locally; it still
+// receives the server's Set-Cookie headers and remains the caller's responsibility.
 func (c *Client) Logout(ctx context.Context) error {
-	_, err := c.PostWithToken(ctx, TokenCSRF, map[string]any{
-		"action": "logout",
-	}, nil)
+	c.mu.Lock()
+	c.loggedInUser, c.loginUser, c.loginPass = "", "", ""
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.ownsJar {
+			hc := *c.hc
+			hc.Jar = newJar()
+			c.hc = &hc
+		}
+		c.tokens = map[TokenType]string{}
+	}()
+	resp, err := c.PostWithToken(ctx, TokenCSRF, map[string]any{"action": "logout"}, nil)
 	if err != nil {
 		return err
 	}
-
-	c.mu.Lock()
-	c.loggedInUser = ""
-	c.loginUser = ""
-	c.loginPass = ""
-	c.mu.Unlock()
-	c.InvalidateAllTokens()
+	if apiErr := responseApiError(resp); apiErr != nil {
+		return apiErr
+	}
 	return nil
 }
